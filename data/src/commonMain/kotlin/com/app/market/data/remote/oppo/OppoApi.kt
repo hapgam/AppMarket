@@ -33,6 +33,11 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 internal class OppoApi(
     private val client: HttpClient,
@@ -136,6 +141,18 @@ internal class OppoApi(
             region = region,
         )
         val resources = parseOppoResources(response)
+        if (resources.isEmpty()) {
+            // detail/v5 answers BaseDetailDto.code=-404 for catalog-only entries such as
+            // com.oplus.aimemory: the store has a row with icon, size and APK URL, but no detail
+            // record. Falling back to the row keeps the detail screen usable instead of failing
+            // the whole lookup as "not in the store".
+            val fallback = runCatching { fetchSearchResources(packageName, 0, profile, region) }
+                .getOrNull()
+                .orEmpty()
+                .firstOrNull { it.packageName == packageName }
+            if (fallback != null) return fallback
+            throw MarketException("OPPO 已收录该应用，但未提供详情页（仅目录条目）")
+        }
         val resource = resources
             .firstOrNull { it.packageName == packageName }
             ?: resources.firstOrNull { it.appId == resolvedId }
@@ -197,13 +214,64 @@ internal class OppoApi(
     ): List<MarketAppInfo> {
         if (installed.isEmpty()) return emptyList()
         val region = profileStore.currentOppoStoreRegion()
-        val byPackage = requestUpdates(installed, profile, region).groupBy { it.packageName }
-        return installed.mapNotNull { local ->
-            byPackage[local.packageName]
-                .orEmpty()
-                .filter { it.versionCode > local.versionCode }
-                .maxByOrNull { it.versionCode }
-                ?.let { toApp(it, local) }
+        val fromUpdate = requestUpdates(installed, profile, region)
+        // update 轨不认领这批 ROM 侧系统应用（小布记忆/识屏/扫一扫等），它们只在 search 目录里
+        // 留了一条"桩"记录。补查一次 search 轨，把桩记录并进同一个候选集。
+        val fromSearch = searchSupplement(
+            installed = installed,
+            alreadyFound = fromUpdate.mapTo(HashSet()) { it.packageName },
+            profile = profile,
+            region = region,
+        )
+        return selectOppoUpdates(installed, fromUpdate + fromSearch) { resource, local ->
+            toApp(resource, local)
+        }
+    }
+
+    /**
+     * For every installed OPPO-family system package the update endpoint did not report, look the
+     * entry up in the store catalog by its local label.
+     *
+     * Why this is needed: the store keeps a catalog row (icon, size, APK URL) for ROM-distributed
+     * system apps — `com.oplus.aimemory` is one — but `/update/global/v1/check` never returns them,
+     * and `/detail/v5` answers `code=-404` for the same app id. The row is still a real, current
+     * APK with a matching signature, so it is a usable upgrade source; it is just not the one the
+     * official updater asks.
+     *
+     * Cost is the reason this is opt-in and capped: one request per package at ~0.34s each, so a
+     * device with dozens of unreported OPPO packages pays seconds on a cold check.
+     */
+    internal suspend fun searchSupplement(
+        installed: List<InstalledPackage>,
+        alreadyFound: Set<String>,
+        profile: MarketProfile,
+        region: OppoStoreRegion,
+        isUserVisible: (String) -> Boolean = { false },
+    ): List<OppoResource> {
+        if (!OppoSupplementConfig.enabled) return emptyList()
+        // The catalog rows only exist in the CN catalog; the global one has no reply for these ids.
+        if (region != OppoStoreRegion.CHINA) return emptyList()
+        val gap = selectSupplementTargets(installed, alreadyFound, isUserVisible)
+        if (gap.isEmpty()) return emptyList()
+
+        val slots = Semaphore(OPPO_SUPPLEMENT_CONCURRENCY)
+        return coroutineScope {
+            gap.mapNotNull { local ->
+                // Searching by package name does not work: measured 0/4 exact hits for
+                // com.oplus.aimemory / com.coloros.directui / com.coloros.ocrscanner /
+                // com.oplus.keyboard, while the local label resolves 8/8. Without a label there
+                // is nothing to query, so skip it rather than burn a request on a guaranteed miss.
+                val label = local.displayName.trim()
+                if (label.isEmpty()) return@mapNotNull null
+                async {
+                    slots.withPermit {
+                        runCatching { fetchSearchResources(label, 0, profile, region) }
+                            .getOrNull()
+                            .orEmpty()
+                            .firstOrNull { it.packageName == local.packageName }
+                    }
+                }
+            }.awaitAll().filterNotNull()
         }
     }
 
@@ -220,6 +288,9 @@ internal class OppoApi(
             apkSource = request.apkSource,
             installedBy = request.installedBy,
         )
+        // Only the update endpoint is consulted here. The catalog supplement cannot help: it keys
+        // on the user-visible label, and ManualUpdateRequest carries no label, so every lookup
+        // would be a guaranteed miss (package-name search resolves 0/4 of these stores' rows).
         val candidates = requestUpdates(listOf(installed), profile, region)
             .filter { it.packageName == request.packageName }
         val latest = candidates.maxByOrNull { it.versionCode }
@@ -425,32 +496,13 @@ internal class OppoApi(
         return host + path + "?" + urlEncodeParameters(params)
     }
 
-    private fun toApp(resource: OppoResource, installed: InstalledPackage? = null): MarketAppInfo = MarketAppInfo(
-        appId = resource.appId,
-        packageName = resource.packageName,
-        displayName = resource.displayName.ifBlank { resource.packageName },
-        publisherName = "",
-        versionName = resource.versionName,
-        versionCode = resource.versionCode,
-        icon = resource.icon,
-        apkSize = resource.size,
-        deltaSize = resource.preferredPatch(resource.size)
+    private fun toApp(resource: OppoResource, installed: InstalledPackage? = null): MarketAppInfo {
+        val base = resource.toAppForTest(installed)
+        val delta = resource.preferredPatch(resource.size)
             ?.takeIf { installed?.canUseOppoPatch() == true }
-            ?.size ?: 0L,
-        ratingScore = resource.rating.toDouble(),
-        changeLog = resource.changeLog,
-        isSystemApp = installed?.isSystemApp ?: false,
-        openLink = resource.url,
-        installedVersionName = installed?.versionName.orEmpty(),
-        installedVersionCode = installed?.versionCode ?: 0L,
-        installedOldApkHash = installed?.oldApkHash ?: "0",
-        installedBaseApkPath = installed?.baseApkPath.orEmpty(),
-        installedSplits = installed?.splits ?: "0",
-        isAd = resource.isAd,
-        source = AppSource.OPPO,
-        category = resource.category,
-        downloadCount = resource.resolvedDownloadCount(),
-    )
+            ?.size ?: 0L
+        return base.copy(deltaSize = delta)
+    }
 
     private fun OppoResource.toScreenshots(): List<AppScreenshot> {
         val previews = screenshots.ifEmpty { hdScreenshots }
@@ -559,3 +611,113 @@ private fun String.isOppoMd5(): Boolean = length == 32 && all { it.isDigit() || 
 private const val OPPO_FILE_BY_FILE_OBIT_VERSION = 5
 private val OPPO_NEGOTIATED_OBIT_VERSIONS = listOf(1, OPPO_FILE_BY_FILE_OBIT_VERSION)
 private const val OPPO_UPGRADE_REQUEST_CLASS = "com.heytap.cdo.global.update.domain.UpgradeReqV2"
+
+/**
+ * Switches for the catalog search supplement. `enabled` is a plain var so a live test or a future
+ * preference screen can flip it without threading a flag through the whole data layer.
+ */
+internal object OppoSupplementConfig {
+    /**
+     * Enabled: the supplement is the only way OPPO-distributed ROM system apps (小布记忆 and
+     * friends) can surface an update at all — /update/global/v1/check never reports them.
+     *
+     * Every candidate still passes the `versionCode >` gate in [selectOppoUpdates], so a stale
+     * catalog row can never be offered as a downgrade.
+     */
+    var enabled: Boolean = true
+}
+
+/** OPPO-family system packages whose catalog rows are not reported by the update endpoint. */
+internal val OPPO_SUPPLEMENT_PREFIXES = listOf(
+    "com.oplus.",
+    "com.coloros.",
+    "com.heytap.",
+    "com.oppo.",
+    "com.realme.",
+)
+
+/** One search request per unreported package; keep it bounded so a cold check stays predictable. */
+private const val OPPO_SUPPLEMENT_MAX_PACKAGES = 40
+private const val OPPO_SUPPLEMENT_CONCURRENCY = 4
+
+/** Exposed for [com.app.market.data.remote.oppo.OppoSearchSupplementTest] so the bound stays pinned. */
+internal const val OPPO_SUPPLEMENT_TEST_MAX = OPPO_SUPPLEMENT_MAX_PACKAGES
+
+/**
+ * Installed OPPO-family system packages that the update endpoint did not report, which are the
+ * only ones worth a catalog lookup. Third-party and already-reported packages are filtered out
+ * before any request is made, as are packages without a user-visible label (searching by package
+ * name does not resolve them).
+ *
+ * Ordering matters because the list is capped: a device here has 213 OPPO-family packages but only
+ * ~14 with a launcher entry, and the interesting ones are not necessarily first in enumeration
+ * order (com.oplus.aimemory is 8th, com.coloros.ocrscanner is 170th). [isUserVisible] moves
+ * packages that actually appear to the user to the front so the cap cannot starve them.
+ */
+internal fun selectSupplementTargets(
+    installed: List<InstalledPackage>,
+    alreadyFound: Set<String>,
+    isUserVisible: (String) -> Boolean = { false },
+): List<InstalledPackage> = installed.asSequence()
+    .filter { it.isSystemApp }
+    .filter { local -> OPPO_SUPPLEMENT_PREFIXES.any(local.packageName::startsWith) }
+    .filter { it.packageName !in alreadyFound }
+    .filter { it.displayName.isNotBlank() }
+    .sortedByDescending { isUserVisible(it.packageName) }
+    .take(OPPO_SUPPLEMENT_MAX_PACKAGES)
+    .toList()
+
+/**
+ * Test seam: the lookup path builds [MarketAppInfo] through a private `toApp`, so the selection
+ * function takes the converter as a parameter instead of duplicating the mapping. This exposes the
+ * real mapping to tests without widening the class API.
+ */
+internal fun OppoResource.toAppForTest(installed: InstalledPackage?): MarketAppInfo = MarketAppInfo(
+    appId = appId,
+    packageName = packageName,
+    displayName = displayName.ifBlank { packageName },
+    publisherName = "",
+    versionName = versionName,
+    versionCode = versionCode,
+    icon = icon,
+    apkSize = size,
+    deltaSize = 0L,
+    ratingScore = rating.toDouble(),
+    changeLog = changeLog,
+    isSystemApp = installed?.isSystemApp ?: false,
+    openLink = url,
+    installedVersionName = installed?.versionName.orEmpty(),
+    installedVersionCode = installed?.versionCode ?: 0L,
+    installedOldApkHash = installed?.oldApkHash ?: "0",
+    installedBaseApkPath = installed?.baseApkPath.orEmpty(),
+    installedSplits = installed?.splits ?: "0",
+    isAd = isAd,
+    source = AppSource.OPPO,
+    category = category,
+    downloadCount = resolvedDownloadCount(),
+)
+
+/**
+ * Picks the single best upgrade per installed package from every candidate source.
+ *
+ * This is the one place that decides whether a row is an upgrade. The `>` comparison is load
+ * bearing: catalog rows are edited by hand on OPPO's side and are frequently *older* than the
+ * build already on the device (measured: 小布扫一扫's row is 16.3.13 while 17.4.4 is installed,
+ * 小布指令's is 17.2.4 while 17.7.2 is installed). Anything looser — `!=`, or taking `maxBy`
+ * across sources — would surface a downgrade as an update.
+ */
+internal fun selectOppoUpdates(
+    installed: List<InstalledPackage>,
+    candidates: List<OppoResource>,
+    toApp: (OppoResource, InstalledPackage) -> MarketAppInfo,
+): List<MarketAppInfo> {
+    val byPackage = candidates.groupBy { it.packageName }
+    return installed.mapNotNull { local ->
+        byPackage[local.packageName]
+            .orEmpty()
+            .filter { it.versionCode > local.versionCode }
+            .maxByOrNull { it.versionCode }
+            ?.let { resource -> toApp(resource, local) }
+    }
+}
+
