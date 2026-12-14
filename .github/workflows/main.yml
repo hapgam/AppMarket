@@ -85,6 +85,15 @@ jobs:
           chmod +x ./gradlew
           ./gradlew :app:android:assembleRelease
 
+      # Runs the desktop (JVM) unit tests, including OppoSearchSupplementTest, which pins the
+      # OPPO catalog-supplement rules: a staler catalog row must never surface as an update.
+      - name: Run unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew :data:desktopTest
+
       - name: Collect APK
         shell: bash
         run: |
